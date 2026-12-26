@@ -35,10 +35,13 @@ const mockParent = {
 let mockSelected = 'index';
 jest.mock('expo-router/react-navigation', () => ({
   HeaderHeightContext: jest.requireActual('react').createContext(108),
+  NavigationContext: jest.requireActual('react').createContext(undefined),
+  NavigationRouteContext: jest.requireActual('react').createContext(undefined),
   useNavigationState: (select: (state: unknown) => unknown) =>
     select({ routes: [{ name: mockSelected }], index: 0 }),
 }));
 const mockBack = jest.fn();
+let mockParams: { q?: string } = {};
 const mockReselect = jest.fn();
 const mockTabPress = new Set<() => void>();
 const mockNav = {
@@ -54,11 +57,12 @@ jest.mock('expo-router', () => ({
   useNavigation: () => mockNav,
   Stack: { Screen: () => null },
   useRouter: () => ({ back: mockBack }),
+  useLocalSearchParams: () => mockParams,
 }));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 58, bottom: 34, left: 0, right: 0 }),
 }));
-jest.mock('@expo/vector-icons/Ionicons', () => () => null);
+jest.mock('@/components/icons/Icon', () => ({ Icon: () => null }));
 jest.mock('../src/components/useColorScheme', () => ({
   useColorScheme: () => 'light',
 }));
@@ -101,12 +105,14 @@ jest.mock('@shopify/flash-list', () => ({
     data,
     renderItem,
     keyExtractor,
+    ListHeaderComponent,
     ListEmptyComponent,
     ListFooterComponent,
   }: {
     data: unknown[];
     renderItem: (args: { item: unknown }) => ReactNode;
     keyExtractor: (item: unknown) => string;
+    ListHeaderComponent?: ReactNode;
     ListEmptyComponent?: ReactNode;
     ListFooterComponent?: ReactNode;
   }) =>
@@ -115,6 +121,7 @@ jest.mock('@shopify/flash-list', () => ({
       .createElement(
         jest.requireActual('react-native').View,
         null,
+        ListHeaderComponent,
         data.length
           ? data.map((item) =>
               jest
@@ -287,6 +294,49 @@ test('duplicate content and unsupported search cards are excluded while question
   expect(host.getByText('已加载 1 条')).toBeTruthy();
 });
 
+test('search keeps emphasis while removing other markup from results', async () => {
+  jest.mocked(searchContent).mockResolvedValue({
+    data: [
+      {
+        type: 'search_result',
+        index: 0,
+        highlight: {
+          title:
+            '<p>甲 <em>乙&#38;丙</em><br><em hidden>隐藏</em><b>丁</b></p>',
+        },
+        object: { id: 'a', type: 'article' },
+      },
+    ],
+    paging: { is_end: true, next: '' },
+  });
+  const host = await renderSearch();
+  await fireEvent.press(host.getByText('历史关键词'));
+  await flushQueries();
+  expect(host.getByText('甲 乙&丙 丁')).toBeVisible();
+  expect(host.getByText('乙&丙')).toBeVisible();
+});
+
+test('paid search results keep the mark their card shows', async () => {
+  const result = (id: string, extra: object) => ({
+    type: 'search_result' as const,
+    highlight: {},
+    index: 0,
+    object: { id, type: 'answer', question: { title: `问题${id}` }, ...extra },
+  });
+  jest.mocked(searchContent).mockResolvedValue({
+    data: [
+      result('paid', { answer_type: 'paid' }),
+      result('free', { answer_type: 'normal' }),
+    ],
+    paging: { is_end: true, next: '' },
+  });
+  const host = await renderSearch();
+  await fireEvent.press(host.getByText('历史关键词'));
+  await flushQueries();
+  expect(mockFeedItems.get('paid')?.answerType).toBe('PAID');
+  expect(mockFeedItems.get('free')?.answerType).not.toBe('PAID');
+});
+
 test('search preserves the API namespace of Lens and zvideo results', async () => {
   jest.mocked(searchContent).mockResolvedValue({
     data: [
@@ -403,7 +453,6 @@ function HomeSearch({ width }: { width: number }) {
           indicatorBgColor: '#eee',
           tintColor: '#08f',
           secondaryTextColor: '#888',
-          textColor: '#111',
           onTabPress: jest.fn(),
         }}
       />
@@ -502,6 +551,64 @@ test('Android keeps the independent input, submit and route back controls', asyn
     expect(mockParent.setOptions).not.toHaveBeenCalled();
     await host.unmount();
   } finally {
+    platform.restore();
+  }
+});
+
+test('a word tapped in an answer opens its results without raising the keyboard', async () => {
+  const platform = jest.replaceProperty(Platform, 'OS', 'android');
+  mockParams = { q: ' 太阳公 ' };
+  try {
+    const host = await renderSearch();
+    expect(searchContent).toHaveBeenCalledWith(
+      '太阳公',
+      0,
+      20,
+      'general',
+      expect.any(Object),
+    );
+    const input = host.getByLabelText('搜索知乎内容');
+    expect(input.props.value).toBe('太阳公');
+    expect(input.props.autoFocus).toBe(false);
+    await host.unmount();
+  } finally {
+    mockParams = {};
+    platform.restore();
+  }
+});
+
+test('another search link opened on the search page replaces the word and its results', async () => {
+  const platform = jest.replaceProperty(Platform, 'OS', 'android');
+  const screen = () => (
+    <QueryClientProvider client={client}>
+      <SearchScreen />
+    </QueryClientProvider>
+  );
+  mockParams = { q: '第一个词' };
+  try {
+    const host = await render(screen());
+    mockParams = { q: '第二个词' };
+    await host.rerender(screen());
+    expect(host.getByLabelText('搜索知乎内容').props.value).toBe('第二个词');
+    expect(searchContent).toHaveBeenLastCalledWith(
+      '第二个词',
+      0,
+      20,
+      'general',
+      expect.any(Object),
+    );
+    // Typing afterwards is not overwritten by the link's word.
+    await fireEvent.changeText(
+      host.getByLabelText('搜索知乎内容'),
+      '自己输入的词',
+    );
+    await host.rerender(screen());
+    expect(host.getByLabelText('搜索知乎内容').props.value).toBe(
+      '自己输入的词',
+    );
+    await host.unmount();
+  } finally {
+    mockParams = {};
     platform.restore();
   }
 });

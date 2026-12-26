@@ -7,13 +7,15 @@ import {
 } from 'react-native';
 import type { CommentItem } from '@/api/zhihu';
 import { BouncyButton } from '@/components/BouncyButton';
-import { CommentBubbleIcon } from '@/components/CommentBubbleIcon';
 import {
   CommentComposer,
   type CommentDraft,
 } from '@/components/CommentComposer';
 import { CommentContent } from '@/components/CommentContent';
 import { CommentIdentityBadges } from '@/components/CommentIdentityBadges';
+import { CommentReplyBox } from '@/components/CommentReplyBox';
+import { useContentCardSurface } from '@/components/contentCardSurface';
+import { Icon } from '@/components/icons/Icon';
 import { LikeButton } from '@/components/LikeButton';
 import { StableAvatar } from '@/components/StableAvatar';
 import {
@@ -49,7 +51,7 @@ export function CommentQuoteCard({
   const cardBody = (
     <>
       <View className="flex-row items-center mb-1 bg-transparent">
-        <CommentBubbleIcon size={14} color={tintColor} />
+        <Icon name="message-circle" size={14} color={tintColor} />
         <Text
           style={{
             color: tintColor,
@@ -101,6 +103,9 @@ export function CommentQuoteCard({
   );
 }
 
+/** Space between a comment card and the screen edge, as for the feed cards. */
+export const COMMENT_CARD_MARGIN = 6;
+
 interface CommentListItemProps {
   item: CommentItem;
   stickers?: Readonly<Record<string, string>>;
@@ -113,6 +118,10 @@ interface CommentListItemProps {
   onPressDelete: (commentId: string | number) => void;
   onLongPress: (item: CommentItem) => void;
   onPressReplies: (item: CommentItem) => void;
+  repliesExpanded?: boolean;
+  onToggleReplies?: (item: CommentItem) => void;
+  /** Draw a card on the page background; otherwise a plain row for sheets. */
+  card?: boolean;
 }
 
 export function canDeleteCommentItem(item: CommentItem): boolean {
@@ -132,26 +141,31 @@ export function CommentListItem({
   onPressDelete,
   onLongPress,
   onPressReplies,
+  repliesExpanded,
+  onToggleReplies,
+  card = false,
 }: CommentListItemProps) {
   const colorScheme = useColorScheme();
+  const cardSurface = useContentCardSurface({ radius: 12, gap: 8 });
   const borderColor = Colors[colorScheme].border;
-  const surfaceColor = Colors[colorScheme].surface;
   const textSecondary = Colors[colorScheme].textSecondary;
   const dangerColor = Colors[colorScheme].danger;
-  const tintColor = useThemeColor({}, 'link');
 
   return (
     <BouncyButton
       accessible={false}
       onLongPress={() => onLongPress(item)}
       delayLongPress={400}
-      style={{
-        paddingHorizontal: 15,
-        paddingVertical: 13,
-        borderRadius: 0,
-        borderBottomWidth: StyleSheet.hairlineWidth,
-        borderBottomColor: borderColor,
-      }}
+      style={[
+        { paddingHorizontal: 15, paddingVertical: 13 },
+        card
+          ? [cardSurface, { marginHorizontal: COMMENT_CARD_MARGIN }]
+          : {
+              borderRadius: 0,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: borderColor,
+            },
+      ]}
     >
       <View className="flex-row bg-transparent">
         <BouncyButton
@@ -238,62 +252,15 @@ export function CommentListItem({
             </View>
           </View>
 
-          {item.child_comment_count > 0 && (
-            <BouncyButton
-              style={{
-                marginTop: 8,
-                borderRadius: 8,
-                backgroundColor: surfaceColor,
-                overflow: 'hidden',
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor,
-                padding: 10,
-              }}
-              onPress={() => onPressReplies(item)}
-            >
-              {(item.child_comments || [])
-                .slice(0, 2)
-                .map((child: CommentItem) => (
-                  <View
-                    key={child.id}
-                    className="flex-row items-start mb-2 bg-transparent"
-                  >
-                    <StableAvatar
-                      uri={child.author?.member?.avatar_url}
-                      className="w-[18px] h-[18px] rounded-full mr-2"
-                    />
-                    <View className="flex-1 bg-transparent">
-                      <Text className="text-xs">
-                        <Text
-                          onPress={() =>
-                            onPressProfile(
-                              child.author.member.url_token ||
-                                child.author.member.id,
-                            )
-                          }
-                          style={{ color: tintColor }}
-                        >
-                          {child.author.member.name}
-                        </Text>
-                        <CommentIdentityBadges comment={child} />
-                      </Text>
-                      <CommentContent
-                        stickers={stickers}
-                        htmlContent={child.content}
-                        width={contentWidth - 26}
-                      />
-                    </View>
-                  </View>
-                ))}
-              <Text
-                type="secondary"
-                className="text-xs font-medium"
-                style={{ color: tintColor }}
-              >
-                查看全部 {item.child_comment_count} 条回复 →
-              </Text>
-            </BouncyButton>
-          )}
+          <CommentReplyBox
+            item={item}
+            stickers={stickers}
+            contentWidth={contentWidth}
+            onPressProfile={onPressProfile}
+            onPressReplies={onPressReplies}
+            expanded={repliesExpanded}
+            onToggleExpanded={onToggleReplies}
+          />
         </View>
       </View>
     </BouncyButton>

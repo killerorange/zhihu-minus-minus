@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, waitFor } from '@testing-library/react-native';
 import type { ComponentProps, ReactNode } from 'react';
+import { Dimensions } from 'react-native';
 import type {
   ZhihuPlainPreviewAnswer,
   ZhihuPreviewAnswer,
@@ -59,7 +60,11 @@ const mockRenderEndorsements = jest.fn(
   (_props: ComponentProps<typeof AnswerEndorsements>) => null,
 );
 const mockRenderFloatingBar = jest.fn(
-  (_props: { canCollapse?: boolean; onCollapse: (id: string) => void }) => null,
+  (_props: {
+    canCollapse?: boolean;
+    visible?: boolean;
+    onCollapse: (id: string) => void;
+  }) => null,
 );
 const mockBodyHandlers = {
   autoLoadMore: jest.fn(() => Promise.resolve(undefined)),
@@ -67,6 +72,7 @@ const mockBodyHandlers = {
   refresh: jest.fn(() => Promise.resolve(undefined)),
   onExpandedChange: jest.fn(),
 };
+let mockFloatingBarVisible = false;
 const mockFloatingBar = jest.fn(
   (options: Parameters<typeof useAnswerPreviewFloatingBar>[0]) => ({
     activeAnswer:
@@ -75,10 +81,11 @@ const mockFloatingBar = jest.fn(
           item.type === 'answer' &&
           (mockActiveAnswerId === null || item.id === mockActiveAnswerId),
       ) ?? null,
-    visible: false,
+    visible: mockFloatingBarVisible,
     viewabilityConfig: {},
     registerFooter: jest.fn(),
     onFooterLayout: jest.fn(),
+    onOpened: jest.fn(),
     onViewableItemsChanged: jest.fn(),
     onScroll: jest.fn(),
     onScrollEnd: jest.fn(),
@@ -95,7 +102,10 @@ const mockAutoLoad = jest.fn(
   }),
 );
 
-jest.mock('@expo/vector-icons/Ionicons', () => () => null);
+jest.mock('@/components/icons/Icon', () => ({ Icon: () => null }));
+jest.mock('../src/components/ThemedLoadingIndicator', () => ({
+  ThemedLoadingIndicator: 'ThemedLoadingIndicator',
+}));
 jest.mock('expo-router', () => ({
   useRouter: () => ({ push: mockRouterPush, back: jest.fn() }),
 }));
@@ -132,6 +142,11 @@ jest.mock('../src/hooks/useAnswerPreviewQuery', () => ({
     fetchNextPage: mockFetchNextPage,
     refetchSelected: mockRefetchSelected,
   }),
+}));
+const mockResolveCollection = jest.fn();
+jest.mock('../src/hooks/useResolvedCollectionStatus', () => ({
+  useResolvedCollectionStatus: (...args: unknown[]) =>
+    mockResolveCollection(...args),
 }));
 jest.mock('../src/hooks/useAnswerReadTouch', () => ({
   useAnswerReadTouch: (answerIds: readonly string[], enabled?: boolean) =>
@@ -191,6 +206,9 @@ jest.mock('../src/components/Themed', () => {
 jest.mock('../src/components/ContentActionBar', () => ({
   CONTENT_ACTION_BAR_HEIGHT: 48,
   getContentActionBarBottom: (inset: number) => Math.max(inset, 12) + 20,
+}));
+jest.mock('../src/components/ThemedLoadingIndicator', () => ({
+  ThemedLoadingIndicator: () => null,
 }));
 jest.mock('../src/components/BouncyButton', () => ({
   BouncyButton:
@@ -253,6 +271,8 @@ jest.mock('../src/features/rich-content', () => {
   const native =
     jest.requireActual<typeof import('react-native')>('react-native');
   return {
+    CollapseMotionContext: react.createContext({ slide: null }),
+    CollapseSlideView: ({ children }: { children: ReactNode }) => children,
     CollapsibleRichContent: (props: CollapseProps) => {
       const id = props.contentKey.split(':').at(-1) ?? '';
       mockPlainCollapses.set(id, props);
@@ -356,6 +376,7 @@ jest.mock('@shopify/flash-list', () => {
           }),
           getFirstItemOffset: () => 100,
           getAbsoluteLastScrollOffset: () => mockScrollOffset,
+          getWindowSize: () => ({ width: 400, height: 800 }),
         }));
         return react.createElement(
           native.ScrollView,
@@ -473,6 +494,7 @@ beforeEach(() => {
   mockScrollOffset = 0;
   mockActiveAnswerId = null;
   mockFollowingAnswers = [structuredAnswer('following-answer')];
+  mockFloatingBarVisible = false;
   mockPlainBodies.clear();
   mockPlainCollapses.clear();
   mockStructuredBodies.clear();
@@ -504,6 +526,10 @@ test('starts the selected answer expanded and lets the floating bar collapse it 
   expect(host.getByTestId('plain-body:selected-answer').props.children).toBe(
     mockPlainAnswer('selected-answer').content,
   );
+  // 宽度直接告诉正文（屏宽减去列表和卡片两侧的留白），不用先占位、量完再排。
+  expect(mockPlainBodies.get('selected-answer')?.initialContentWidth).toBe(
+    Dimensions.get('window').width - 2 * (6 + 12),
+  );
   expect(mockPlainBodies.get('selected-answer')).toMatchObject({
     selectable: true,
     onRefresh: expect.any(Function),
@@ -526,12 +552,12 @@ test('starts the selected answer expanded and lets the floating bar collapse it 
   await act(() =>
     mockRenderFloatingBar.mock.calls.at(-1)?.[0].onCollapse('selected-answer'),
   );
-  // The card gap stays visible below the header once the scroll lands.
-  expect(mockScrollToOffset).toHaveBeenCalledWith({
-    offset: 12,
-    animated: true,
-  });
-  await waitFor(() => expectExpandedIds([]));
+  // Shorter and moved in one step, without travelling back through the text.
+  expectExpandedIds([]);
+  expect(mockScrollToOffset).toHaveBeenCalledTimes(1);
+  expect(mockScrollToOffset).toHaveBeenCalledWith(
+    expect.objectContaining({ animated: false }),
+  );
   expect(host.getByTestId('plain-toggle:selected-answer')).toHaveProp(
     'accessibilityState',
     { expanded: false },
@@ -562,12 +588,37 @@ test('starts the selected answer expanded and lets the floating bar collapse it 
     nativeEvent: { contentOffset: { x: 0, y: 2800 } },
   });
   await fireEvent.press(host.getByTestId('structured-toggle:following-answer'));
-  // Collapsing scrolls back to the answer start before its height shrinks.
-  expect(mockScrollToOffset).toHaveBeenCalledWith(
-    expect.objectContaining({ offset: 612, animated: true }),
-  );
-  expectExpandedIds(['selected-answer', 'following-answer']);
   await waitFor(() => expectExpandedIds(['selected-answer']));
+  await host.unmount();
+});
+
+test('the floating bar makes way for the text selection actions of any answer', async () => {
+  mockFloatingBarVisible = true;
+  const { element } = createHost();
+  const host = await render(element);
+  const barVisible = () => mockRenderFloatingBar.mock.calls.at(-1)?.[0].visible;
+  expect(barVisible()).toBe(true);
+  await act(() =>
+    mockStructuredBodies
+      .get('following-answer')
+      ?.onSelectionActionsChange?.(true),
+  );
+  expect(barVisible()).toBe(false);
+  // Another body mounting reports that it has no selection of its own.
+  await act(() =>
+    mockPlainBodies.get('selected-answer')?.onSelectionActionsChange?.(false),
+  );
+  expect(barVisible()).toBe(false);
+  await act(() =>
+    mockStructuredBodies
+      .get('following-answer')
+      ?.onSelectionActionsChange?.(false),
+  );
+  expect(barVisible()).toBe(true);
+  await act(() =>
+    mockPlainBodies.get('selected-answer')?.onSelectionActionsChange?.(true),
+  );
+  expect(barVisible()).toBe(false);
   await host.unmount();
 });
 
@@ -620,19 +671,18 @@ test('refresh restores the selected answer and collapses later answers for both 
   await host.unmount();
 });
 
-test('a pending collapse cannot override a pull-to-refresh reopening the first answer', async () => {
+test('a collapse just before a pull-to-refresh does not keep the first answer closed', async () => {
   jest.useFakeTimers();
   try {
     mockScrollOffset = 3000;
     const host = await render(createHost().element);
     await fireEvent.press(host.getByTestId('plain-toggle:selected-answer'));
-    expect(mockScrollToOffset).toHaveBeenCalledWith({
-      animated: true,
-      offset: 12,
-    });
+    expectExpandedIds([]);
+    mockScrollToOffset.mockClear();
     await fireEvent.press(host.getByTestId('refresh-preview-list'));
     await act(async () => jest.advanceTimersByTimeAsync(1500));
     expectExpandedIds(['selected-answer']);
+    expect(mockScrollToOffset).not.toHaveBeenCalled();
     await host.unmount();
   } finally {
     jest.useRealTimers();

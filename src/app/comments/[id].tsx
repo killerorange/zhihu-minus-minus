@@ -1,6 +1,6 @@
-import { FlashList } from '@shopify/flash-list';
+import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams } from 'expo-router';
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
@@ -24,31 +24,46 @@ import {
   parseAnswerSegmentCommentContext,
   parseAnswerSegmentCommentTarget,
 } from '@/api/zhihu';
-import { BouncyButton } from '@/components/BouncyButton';
 import { CommentActionSheet } from '@/components/CommentActionSheet';
 import type { CommentDraft } from '@/components/CommentComposer';
 import {
+  COMMENT_CARD_MARGIN,
   CommentComposerSurface,
   CommentListItem,
   CommentQuoteCard,
   canDeleteCommentItem,
 } from '@/components/CommentSectionParts';
+import { ListFooter } from '@/components/ListFooter';
+import { ListRefreshControl } from '@/components/ListRefreshControl';
 import { QueryErrorView } from '@/components/QueryErrorView';
+import { SortOptions } from '@/components/SortOptions';
 import { useIsLiquidGlassActive } from '@/components/surfaces/FloatingSurface';
 import { Text, useThemeColor, View } from '@/components/Themed';
 import { useColorScheme } from '@/components/useColorScheme';
 import Colors from '@/constants/Colors';
 import { usePaneDimensions } from '@/features/adaptive-layout/PaneContext';
+import { useAppRouter as useRouter } from '@/hooks/useAppRouter';
 import { useCommentKeyboardLayout } from '@/hooks/useCommentKeyboardLayout';
 import {
   useCommentListQuery,
   useCommentStickers,
 } from '@/hooks/useCommentQueries';
+import { useListPreload } from '@/hooks/useListPreload';
 import { getSegmentCommentCountKey } from '@/hooks/useSegmentCommentCount';
 import { getAuthSessionVersion } from '@/store/useAuthStore';
+import { useSettingsStore } from '@/store/useSettingsStore';
 import { serializeParentComment } from '@/utils/commentRoute';
+import { revealListItemTop } from '@/utils/revealListItem';
+import { showToast } from '@/utils/toast';
 import { buildZhihuContent, buildZhihuImageHtml } from '@/utils/zhihuContent';
 import { getZhihuErrorMessage } from '@/utils/zhihuError';
+
+const COMMENT_ORDERS = [
+  { value: 'score', label: '默认' },
+  { value: 'ts', label: '最新' },
+] as const;
+/** 输入框上方自带的留白。列表底部不再算它，末尾的文字才上下居中。 */
+const INPUT_BAR_GAP = 8;
 
 export default function CommentScreen() {
   const { id, type, segmentId, count, text, pid, startOffset, endOffset } =
@@ -64,6 +79,7 @@ export default function CommentScreen() {
     }>();
   const router = useRouter();
   const parentSessionVersion = React.useRef(getAuthSessionVersion()).current;
+  const listPreload = useListPreload(0.3);
   const [inputText, setInputText] = useState('');
   const [replyTo, setReplyTo] = useState<{ id: string; name: string } | null>(
     null,
@@ -79,11 +95,10 @@ export default function CommentScreen() {
   const _insets = useSafeAreaInsets();
   const colorScheme = useColorScheme();
   const useGlass = useIsLiquidGlassActive();
-  const surfaceColor = Colors[colorScheme].surface;
   const tintColor = useThemeColor({}, 'link');
   const { width: paneWidth } = usePaneDimensions();
-  // 减去头像(32) + 间距(12) + 左右padding(30)
-  const contentWidth = paneWidth - 32 - 12 - 30;
+  // 减去头像(32) + 间距(12) + 左右padding(30) + 卡片两侧的间隙
+  const contentWidth = paneWidth - 32 - 12 - 30 - COMMENT_CARD_MARGIN * 2;
   const insets = _insets;
   const commentResourceType: CommentResourceType =
     type === 'question'
@@ -119,10 +134,28 @@ export default function CommentScreen() {
 
   const [inputBarHeight, setInputBarHeight] = useState(80 + insets.bottom);
   const [orderBy, setOrderBy] = useState<'score' | 'ts'>('score');
+  // 放在页面上而不是每一行里：行滑出屏幕会被复用，展开状态不能跟着丢或串到别的评论。
+  const [expandedReplies, setExpandedReplies] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const expandRepliesInline = useSettingsStore(
+    (state) => state.expandRepliesInline,
+  );
+  const listRef = React.useRef<FlashListRef<CommentItem>>(null);
+  const toggleReplies = (item: CommentItem) => {
+    const next = new Set(expandedReplies);
+    if (next.delete(String(item.id))) {
+      revealListItemTop(listRef.current, comments.indexOf(item));
+    } else {
+      next.add(String(item.id));
+    }
+    setExpandedReplies(next);
+  };
   const {
     comments,
     isLoading,
     isError,
+    error,
     isFetchNextPageError,
     isFetchingNextPage,
     hasNextPage,
@@ -163,10 +196,15 @@ export default function CommentScreen() {
         ? getSegmentCommentCountKey(segmentContext, getAuthSessionVersion())
         : undefined,
     onSuccess: async (_comment, _draft, segmentCountKey) => {
-      Alert.alert(replyTo ? '回复成功喵！' : '发布成功喵！');
+      showToast(replyTo ? '回复成功喵！' : '发布成功喵！');
       setInputText('');
       setReplyTo(null);
       refetch();
+      if (replyTo) {
+        void queryClient.invalidateQueries({
+          queryKey: ['replies', replyTo.id],
+        });
+      }
       if (segmentCountKey) {
         const filter = { queryKey: segmentCountKey, exact: true };
         // 发布前发出的计数请求不能覆盖这次失效。
@@ -188,7 +226,7 @@ export default function CommentScreen() {
       setCommentAction(null);
       void refetch();
       void queryClient.invalidateQueries({ queryKey: ['comments'] });
-      Alert.alert('删除成功', '评论已删除喵！');
+      showToast('评论已删除喵！');
     },
     onError: (err: unknown) =>
       Alert.alert('删除失败', getZhihuErrorMessage(err)),
@@ -224,6 +262,7 @@ export default function CommentScreen() {
 
   const renderComment = ({ item }: { item: CommentItem }) => (
     <CommentListItem
+      card
       item={item}
       stickers={stickers}
       contentWidth={contentWidth}
@@ -233,13 +272,15 @@ export default function CommentScreen() {
       onPressProfile={goToProfile}
       onPressReply={(target) => {
         setReplyTo({
-          id: target.id as string,
+          id: String(target.id),
           name: target.author.member.name,
         });
         inputRef.current?.focus();
       }}
       onPressDelete={requestDelete}
       onLongPress={handleLongPressComment}
+      repliesExpanded={expandedReplies.has(String(item.id))}
+      onToggleReplies={expandRepliesInline ? toggleReplies : undefined}
       onPressReplies={(target) =>
         router.push(
           `/comments/replies/${target.id}?parent=${encodeURIComponent(
@@ -258,67 +299,69 @@ export default function CommentScreen() {
       collapsable={false}
       onLayout={onContainerLayout}
       className="flex-1"
-      style={{ backgroundColor: surfaceColor }}
+      style={{ backgroundColor: Colors[colorScheme].background }}
     >
       <Stack.Screen
         options={{
           title: `评论${count ? ` (${count})` : ''}`,
           headerRight: () =>
             !isSegmentDiscussion && (
-              <BouncyButton
-                onPress={() =>
-                  setOrderBy((prev) => (prev === 'score' ? 'ts' : 'score'))
-                }
+              <View
                 style={{
-                  marginRight: useGlass ? 0 : 4,
-                  borderRadius: 6,
-                  paddingHorizontal: 4,
-                  paddingVertical: 2,
+                  marginRight: useGlass ? 0 : 7,
+                  backgroundColor: 'transparent',
                 }}
               >
-                <Text
-                  style={{ color: tintColor, fontSize: 14, fontWeight: '600' }}
-                >
-                  {orderBy === 'score' ? '默认' : '最新'}
-                </Text>
-              </BouncyButton>
+                <SortOptions
+                  options={COMMENT_ORDERS}
+                  value={orderBy}
+                  onChange={setOrderBy}
+                />
+              </View>
             ),
         }}
       />
 
       <View style={StyleSheet.absoluteFill}>
         <FlashList
+          ref={listRef}
           data={comments}
           renderItem={renderComment}
+          extraData={expandedReplies}
           keyExtractor={(item: CommentItem) => item.id.toString()}
           {...({ estimatedItemSize: 120 } as object)}
-          onRefresh={() => void refresh()}
-          refreshing={refreshing}
+          refreshControl={
+            <ListRefreshControl
+              loading={isLoading}
+              refreshing={refreshing}
+              onRefresh={() => void refresh()}
+              gapBelow={8}
+            />
+          }
           onEndReached={() =>
             hasNextPage &&
             !isFetching &&
             !isFetchNextPageError &&
             fetchNextPage()
           }
-          onEndReachedThreshold={0.3}
+          {...listPreload}
           keyboardDismissMode="on-drag"
           contentContainerStyle={{
-            paddingBottom: inputBarHeight + 20,
+            paddingBottom: Math.max(0, inputBarHeight - INPUT_BAR_GAP),
             paddingTop: 8,
           }}
           ListHeaderComponent={text ? <CommentQuoteCard text={text} /> : null}
           ListFooterComponent={
-            isFetchingNextPage ? (
-              <View className="py-4 items-center bg-transparent">
-                <ActivityIndicator size="small" color={tintColor} />
-              </View>
-            ) : isFetchNextPageError ? (
-              <QueryErrorView
-                compact
-                message="更多评论加载失败"
-                onRetry={() => void fetchNextPage()}
-              />
-            ) : null
+            <ListFooter
+              cardGap={8}
+              count={comments.length}
+              loading={isFetchingNextPage}
+              hasMore={hasNextPage}
+              failed={isFetchNextPageError}
+              failedText="更多评论加载失败"
+              onRetry={() => void fetchNextPage()}
+              inset={false}
+            />
           }
           ListEmptyComponent={
             isLoading ? (
@@ -328,6 +371,7 @@ export default function CommentScreen() {
             ) : isError ? (
               <QueryErrorView
                 message="评论加载失败"
+                error={error}
                 onRetry={() => void refetch()}
               />
             ) : (
@@ -352,7 +396,7 @@ export default function CommentScreen() {
             left: 0,
             right: 0,
             paddingHorizontal: 15,
-            paddingTop: 8,
+            paddingTop: INPUT_BAR_GAP,
           },
           inputBarAnimatedStyle,
         ]}

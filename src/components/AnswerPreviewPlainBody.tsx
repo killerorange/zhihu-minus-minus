@@ -10,7 +10,11 @@ export interface AnswerPreviewPlainBodyProps {
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   onRefresh: () => void;
+  onSelectionActionsChange?: (visible: boolean) => void;
   footerContent?: ReactNode;
+  /** Width of the text inside the card, so it needn't be measured first. */
+  contentWidth?: number;
+  onClippedHeightChange?: (height: number) => void;
 }
 
 /** Keep the original renderer and metadata while clipping the collapsed preview. */
@@ -20,13 +24,16 @@ export function AnswerPreviewPlainBody({
   expanded,
   onExpandedChange,
   onRefresh,
+  onSelectionActionsChange,
   footerContent,
+  contentWidth,
+  onClippedHeightChange,
 }: AnswerPreviewPlainBodyProps) {
   const html = typeof item.content === 'string' ? item.content : undefined;
   const contentArray =
     typeof item.content === 'string' ? undefined : item.content;
-  const incomplete =
-    item.contentNeedTruncated || item.answerType?.toUpperCase() === 'PAID';
+  const paid = item.answerType?.toUpperCase() === 'PAID' && !item.paidPurchased;
+  const incomplete = item.contentNeedTruncated || paid;
 
   return (
     <View>
@@ -36,10 +43,11 @@ export function AnswerPreviewPlainBody({
         expanded={expanded}
         onExpandedChange={onExpandedChange}
         footerContent={footerContent}
+        onClippedHeightChange={onClippedHeightChange}
         footer={
           incomplete ? (
             <Text type="secondary" className="text-xs mt-2">
-              当前仅展示部分正文
+              {paid ? '付费内容，' : ''}当前仅展示部分正文
             </Text>
           ) : undefined
         }
@@ -54,7 +62,9 @@ export function AnswerPreviewPlainBody({
             linkCardInfo={item.linkCardInfo}
             selectable
             progressive
+            initialContentWidth={contentWidth}
             onRefresh={onRefresh}
+            onSelectionActionsChange={onSelectionActionsChange}
           />
         </View>
       </CollapsibleRichContent>

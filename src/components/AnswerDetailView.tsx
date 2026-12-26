@@ -1,6 +1,5 @@
-import Ionicons from '@expo/vector-icons/Ionicons';
 import { skipToken, useMutation, useQuery } from '@tanstack/react-query';
-import { useNavigation, useRouter } from 'expo-router';
+import { useNavigation } from 'expo-router';
 import React, { useRef } from 'react';
 import {
   Alert,
@@ -29,7 +28,6 @@ import { AnswerEndorsements } from '@/components/AnswerEndorsements';
 import { AnswerLoadingPlaceholder } from '@/components/AnswerLoadingPlaceholder';
 import { BouncyButton } from '@/components/BouncyButton';
 import { CollectionButton } from '@/components/CollectionButton';
-import { CommentBubbleIcon } from '@/components/CommentBubbleIcon';
 import {
   CONTENT_ACTION_BAR_HEIGHT,
   ContentActionBar,
@@ -40,20 +38,25 @@ import { ContentRelationshipNotice } from '@/components/ContentRelationshipNotic
 import { useDetailNavigationHeight } from '@/components/DetailNavigationHeader';
 import { FollowButton } from '@/components/FollowButton';
 import { InitialContentReveal } from '@/components/InitialContentReveal';
+import { Icon } from '@/components/icons/Icon';
 import { MoreActionsButton } from '@/components/MoreActionsButton';
+import { PaidTag } from '@/components/PaidTag';
 import { QueryErrorView } from '@/components/QueryErrorView';
 import { ReadingProgressNotice } from '@/components/ReadingProgressNotice';
 import { ReadingScrollIndicator } from '@/components/ReadingScrollIndicator';
 import { ReadingScrollViewport } from '@/components/ReadingScrollViewport';
+import { AnswerReadReport } from '@/components/ReadReports';
 import { SegmentedVoteCapsule } from '@/components/SegmentedVoteCapsule';
 import { ShareMenu } from '@/components/ShareMenu';
 import { RetainedAvatar } from '@/components/StableAvatar';
-import { Text, useThemeColor, View } from '@/components/Themed';
+import { Text, ThemedIcon, useThemeColor, View } from '@/components/Themed';
 import { useColorScheme } from '@/components/useColorScheme';
 import Colors from '@/constants/Colors';
+import { iconSize } from '@/constants/iconSize';
 import {
   useIsTwoPaneLayout,
   usePaneDimensions,
+  usePaneEntering,
 } from '@/features/adaptive-layout/PaneContext';
 import { TitleTransitionTarget } from '@/features/adaptive-layout/TitleTransition';
 import {
@@ -62,23 +65,29 @@ import {
   ZhihuContent,
 } from '@/features/rich-content';
 import { useAnswerDetailQuery } from '@/hooks/useAnswerDetailQuery';
-import {
-  type AnswerReadSession,
-  useAnswerDetailRead,
-} from '@/hooks/useAnswerDetailRead';
+import type { AnswerReadSession } from '@/hooks/useAnswerDetailRead';
 import type { AnswerHeaderScrollHandler } from '@/hooks/useAnswerHeaderState';
+import { useAppRouter as useRouter } from '@/hooks/useAppRouter';
 import { useDoubleTapAction } from '@/hooks/useDoubleTapAction';
 import { useOptimisticToggle } from '@/hooks/useOptimisticToggle';
+import { usePinnedAnswerTitle } from '@/hooks/usePinnedAnswerTitle';
 import { useProgressiveTailInteraction } from '@/hooks/useProgressiveTailInteraction';
 import { useReadingContentMeasurement } from '@/hooks/useReadingContentMeasurement';
+import { useReadingInset } from '@/hooks/useReadingInset';
 import { useReadingProgress } from '@/hooks/useReadingProgress';
 import { useRichContentReadiness } from '@/hooks/useRichContentReadiness';
 import { getAuthSessionVersion, useAuthStore } from '@/store/useAuthStore';
 import { useCollectionStore } from '@/store/useCollectionStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import { getAnswerEndorsementsKey } from '@/utils/answerEndorsements';
+import { singleLine } from '@/utils/contentActions';
 import { formatDate } from '@/utils/date';
+import { isPaidPreview } from '@/utils/paidContent';
+import { showToast } from '@/utils/toast';
 import { getZhihuErrorMessage, getZhihuErrorStatus } from '@/utils/zhihuError';
+
+/** 正文左右边距，和标题、作者的 px-5 对齐（NativeWind 在手机上 1rem = 14）。 */
+const BODY_PADDING = 17.5;
 
 export interface AnswerEndorsementSource {
   answerId: string;
@@ -113,7 +122,7 @@ function getMaxScroll(contentHeight: number, viewportHeight: number) {
     : Infinity;
 }
 
-export const AnswerDetailView = ({
+const AnswerDetailViewContent = ({
   id,
   readSession,
   endorsementSource,
@@ -168,6 +177,8 @@ export const AnswerDetailView = ({
   const lastCallbackTime = useSharedValue(0);
 
   const [menuVisible, setMenuVisible] = React.useState(false);
+  const [selectionActionsVisible, setSelectionActionsVisible] =
+    React.useState(false);
   const [hasBeenFocused, setHasBeenFocused] = React.useState(isFocused);
 
   React.useEffect(() => {
@@ -213,8 +224,16 @@ export const AnswerDetailView = ({
   );
   const fontSizeScale = useSettingsStore((state) => state.fontSizeScale);
   const lineHeightScale = useSettingsStore((state) => state.lineHeightScale);
+  const autoSpacing = useSettingsStore((state) => state.autoSpacing);
   const dimensions = usePaneDimensions();
+  const readingInset = useReadingInset();
+  const entering = usePaneEntering();
   const twoPane = useIsTwoPaneLayout();
+  const title =
+    answer?.question?.title ||
+    initialTitle ||
+    (isError ? '标题加载失败' : '加载中...');
+  const titlePinned = usePinnedAnswerTitle();
   // Reserve the visible reading area during the fetch and native layout so
   // the footer does not jump into view before the measured body replaces it.
   const placeholderHeight =
@@ -227,6 +246,8 @@ export const AnswerDetailView = ({
   );
   const waitForNativeLayout =
     richContentRenderer === 'native-v2' && isRichTextNativeAvailable();
+  // iOS 没有验证过，仍等排版完成再淡入。
+  const showBodyAtOnce = Platform.OS === 'android' && waitForNativeLayout;
   const shouldRenderBody =
     isFocused || hasBeenFocused || (isPreloading && Boolean(answer));
   const contentLayoutSource = React.useMemo(
@@ -235,6 +256,7 @@ export const AnswerDetailView = ({
       content: answer?.content,
       fontSizeScale,
       lineHeightScale,
+      autoSpacing,
       width: dimensions.width,
       fontScale: dimensions.fontScale,
       waitForNativeLayout,
@@ -246,6 +268,7 @@ export const AnswerDetailView = ({
       answer?.content,
       fontSizeScale,
       lineHeightScale,
+      autoSpacing,
       dimensions.width,
       dimensions.fontScale,
       waitForNativeLayout,
@@ -260,12 +283,6 @@ export const AnswerDetailView = ({
   const contentReadable = hasBody && (!waitForNativeLayout || layout.readable);
   const showContentFooter =
     !answer?.content || !waitForNativeLayout || layout.complete;
-  useAnswerDetailRead(
-    id,
-    answer?.question?.id != null ? String(answer.question.id) : questionId,
-    isFocused && contentReadable,
-    readSession,
-  );
 
   const updateHeader = React.useCallback(
     (offset: number, scrolling: boolean) => {
@@ -427,7 +444,7 @@ export const AnswerDetailView = ({
     mutationFn: (attempt: AnswerDeleteScope) => deleteAnswer(attempt.id),
     onSuccess: (_data, attempt) => {
       if (!isCurrentDelete(attempt)) return;
-      Alert.alert('删除成功', '你的回答已删除喵！');
+      showToast('回答已删除喵！');
       // Dispatch from this route, so a newer list/detail is never popped.
       const target = navigation.getState()?.key;
       if (target) navigation.dispatch({ type: 'GO_BACK', target });
@@ -533,6 +550,14 @@ export const AnswerDetailView = ({
 
   return (
     <View className="flex-1">
+      <AnswerReadReport
+        answerId={id}
+        questionId={
+          answer?.question?.id != null ? String(answer.question.id) : questionId
+        }
+        enabled={isFocused && contentReadable}
+        session={readSession}
+      />
       <GestureDetector gesture={doubleTapVote}>
         <ReadingScrollViewport
           doubleTap={doubleTapVote}
@@ -568,8 +593,9 @@ export const AnswerDetailView = ({
             }}
             onContentSizeChange={handleContentSizeChange}
             contentContainerStyle={{
-              paddingTop: navigationHeight + 14,
-              paddingBottom: CONTENT_ACTION_BAR_HEIGHT + 36 + actionBarBottom,
+              paddingTop: titlePinned ? navigationHeight : navigationHeight + 4,
+              paddingBottom: CONTENT_ACTION_BAR_HEIGHT + 16 + actionBarBottom,
+              paddingHorizontal: readingInset,
             }}
           >
             <View
@@ -583,46 +609,36 @@ export const AnswerDetailView = ({
                 scheduleOnUI(syncHeaderLayout, offset);
               }}
             >
-              <BouncyButton
-                accessibilityRole="button"
-                accessibilityLabel="查看问题"
-                onPress={() => {
-                  const target = answer?.question?.id || questionId;
-                  if (target) router.push(`/question/${target}`);
-                }}
-                className="bg-transparent"
-              >
-                <View className="flex-row items-center gap-1 mb-2 bg-transparent">
-                  <Text
-                    type="secondary"
-                    style={{ fontSize: 12, lineHeight: 18 }}
-                  >
-                    来自问题
-                  </Text>
-                  <Ionicons
-                    name="chevron-forward"
-                    size={12}
-                    color={secondaryColor}
-                  />
-                </View>
+              {titlePinned ? null : (
+                /* The button clips its content, so it has to fly along. */
                 <TitleTransitionTarget
                   id={String(questionId || answer?.question?.id || id)}
                   enabled={isFocused}
                 >
-                  <View>
+                  <BouncyButton
+                    accessibilityRole="button"
+                    accessibilityLabel="查看问题"
+                    onPress={() => {
+                      const target = answer?.question?.id || questionId;
+                      if (target) router.push(`/question/${target}`);
+                    }}
+                    className="bg-transparent"
+                  >
                     <Text
                       style={{
-                        fontSize: 21,
-                        lineHeight: 29,
-                        fontWeight: '700',
+                        fontSize: 19,
+                        lineHeight: 27,
+                        fontWeight: '600',
                       }}
                     >
-                      {answer?.question?.title || initialTitle || '加载中...'}
+                      {title}
                     </Text>
-                  </View>
+                  </BouncyButton>
                 </TitleTransitionTarget>
-              </BouncyButton>
-              <View className="flex-row items-center pt-4 pb-5 justify-between gap-3 bg-transparent">
+              )}
+              <View
+                className={`flex-row items-center pb-3 justify-between gap-2.5 bg-transparent ${titlePinned ? 'pt-2' : 'pt-4'}`}
+              >
                 <BouncyButton
                   onPress={goToProfile}
                   className="flex-row items-center flex-1 bg-transparent"
@@ -651,7 +667,7 @@ export const AnswerDetailView = ({
                         style={{ fontSize: 12, lineHeight: 18 }}
                         numberOfLines={1}
                       >
-                        {answer.author.headline}
+                        {singleLine(answer.author.headline)}
                       </Text>
                     ) : null}
                   </View>
@@ -672,16 +688,13 @@ export const AnswerDetailView = ({
               />
             ) : isError && !answer && getZhihuErrorStatus(error) !== 404 ? (
               <QueryErrorView
-                message={isGuest ? getZhihuErrorMessage(error) : '回答加载失败'}
+                message="回答加载失败"
+                error={error}
                 onRetry={() => void refetch()}
               />
             ) : getZhihuErrorStatus(error) === 404 && !answer ? (
               <View className="h-[300px] justify-center items-center px-6 bg-transparent">
-                <Ionicons
-                  name="compass-outline"
-                  size={48}
-                  color={secondaryColor}
-                />
+                <Icon name="compass" size={48} color={secondaryColor} />
                 <Text className="text-base font-bold mt-4 mb-2 text-foreground dark:text-foreground-dark">
                   你似乎来到了没有知识存在的荒原
                 </Text>
@@ -702,7 +715,11 @@ export const AnswerDetailView = ({
                 </BouncyButton>
               </View>
             ) : (
-              <View className="px-5 pb-2 bg-transparent">
+              <View
+                testID="answer-body-container"
+                className="pb-2 bg-transparent"
+                style={{ paddingHorizontal: BODY_PADDING }}
+              >
                 <AnswerEndorsements
                   endorsements={endorsements}
                   enabled={isFocused}
@@ -713,7 +730,20 @@ export const AnswerDetailView = ({
                   enabled={isFocused && Boolean(answer)}
                   voteCount={answer?.voteup_count}
                 />
-                <InitialContentReveal key={id} ready={contentReadable}>
+                {isPaidPreview(answer) ? (
+                  <Text
+                    type="secondary"
+                    style={{ fontSize: 13, marginBottom: 12 }}
+                  >
+                    <PaidTag />
+                    只能试读，全文要在知乎 App 里看
+                  </Text>
+                ) : null}
+                <InitialContentReveal
+                  key={id}
+                  ready={contentReadable}
+                  immediate={showBodyAtOnce}
+                >
                   <ZhihuContent
                     selectable={isFocused}
                     suppressDoubleTapSelection={isDoubleTapEnabled}
@@ -724,11 +754,16 @@ export const AnswerDetailView = ({
                     type="answer"
                     onRefresh={refetch}
                     renderPlaceholder={renderContentPlaceholder}
+                    initialContentWidth={
+                      dimensions.width - (BODY_PADDING + readingInset) * 2
+                    }
+                    showFirstBlockAtOnce={showBodyAtOnce}
                     progressive
                     canExpandProgressiveTail={tail.canExpandProgressiveTail}
-                    pauseProgressiveTail={!isFocused}
+                    pauseProgressiveTail={!isFocused || entering}
                     onFirstContentLayout={layout.onFirstContentLayout}
                     onLayoutReady={layout.onLayoutReady}
+                    onSelectionActionsChange={setSelectionActionsVisible}
                   />
                 </InitialContentReveal>
                 {showContentFooter &&
@@ -752,8 +787,7 @@ export const AnswerDetailView = ({
                 {showContentFooter && (
                   <View
                     style={{
-                      marginTop: 20,
-                      paddingTop: 12,
+                      marginTop: 4,
                     }}
                     className="bg-transparent"
                   >
@@ -808,6 +842,8 @@ export const AnswerDetailView = ({
       {/* Footer Actions */}
       <ContentActionBar
         bottomInset={insets.bottom}
+        // 选字时操作卡片占用这个位置，操作栏先让开。
+        visible={!selectionActionsVisible}
         variant="islands"
         interactiveGlass
         shrinkLeading
@@ -851,7 +887,11 @@ export const AnswerDetailView = ({
               }}
               onPress={() => router.push(`/comments/${id}?type=answer`)}
             >
-              <CommentBubbleIcon size={20} />
+              <ThemedIcon
+                name="message-circle"
+                size={iconSize.action}
+                colorType="secondary"
+              />
             </ContentActionButton>
             <MoreActionsButton
               disabled={!answer}
@@ -884,7 +924,7 @@ export const AnswerDetailView = ({
             ? [
                 {
                   key: 'edit',
-                  icon: 'create-outline' as const,
+                  icon: 'edit' as const,
                   label: '编辑回答',
                   disabled: !answer.question?.id && !questionId,
                   onPress: () => {
@@ -900,7 +940,7 @@ export const AnswerDetailView = ({
             ? [
                 {
                   key: 'delete',
-                  icon: 'trash-outline' as const,
+                  icon: 'trash' as const,
                   label: '删除回答',
                   destructive: true,
                   disabled: deleteMutation.isPending,
@@ -913,3 +953,8 @@ export const AnswerDetailView = ({
     </View>
   );
 };
+
+// 回答页 Pager 会为列表里每个回答渲染一页（可达几十页）。切换回答时页面整体
+// 重渲染，不 memo 的话每页都要重跑全部 hooks，真机上一次要 200–500ms。
+// props 都是基础类型或稳定引用，浅比较后只有焦点变化的两三页会重渲染。
+export const AnswerDetailView = React.memo(AnswerDetailViewContent);
